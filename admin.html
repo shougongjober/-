@@ -135,6 +135,8 @@
     }
 
     fileInput.addEventListener("change", () => {
+      selectedBlob = null;
+      saveButton.disabled = true;
       const file = fileInput.files[0];
       if (!file) return;
       if (file.size > 8 * 1024 * 1024) {
@@ -143,15 +145,26 @@
         return;
       }
 
+      status.textContent = "正在处理图片...";
+      status.className = "status";
       const objectUrl = URL.createObjectURL(file);
       preview.src = objectUrl;
       const image = new Image();
       image.onload = () => {
+        const scale = Math.min(1, 2048 / Math.max(image.naturalWidth, image.naturalHeight));
         const canvas = document.createElement("canvas");
-        canvas.width = image.naturalWidth;
-        canvas.height = image.naturalHeight;
-        canvas.getContext("2d").drawImage(image, 0, 0);
+        canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+        canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+        const context = canvas.getContext("2d");
+        if (!context) {
+          URL.revokeObjectURL(objectUrl);
+          status.textContent = "无法处理图片。";
+          status.className = "status error";
+          return;
+        }
+        context.drawImage(image, 0, 0, canvas.width, canvas.height);
         canvas.toBlob((blob) => {
+          URL.revokeObjectURL(objectUrl);
           if (!blob) {
             status.textContent = "无法转换图片格式。";
             status.className = "status error";
@@ -161,8 +174,7 @@
           saveButton.disabled = false;
           status.textContent = "";
           status.className = "status";
-        }, "image/webp", 0.92);
-        URL.revokeObjectURL(objectUrl);
+        }, "image/webp", 0.9);
       };
       image.onerror = () => {
         URL.revokeObjectURL(objectUrl);
@@ -172,13 +184,24 @@
       image.src = objectUrl;
     });
 
-    function bytesToBase64(bytes) {
-      let binary = "";
-      const chunkSize = 0x8000;
-      for (let i = 0; i < bytes.length; i += chunkSize) {
-        binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-      }
-      return btoa(binary);
+    function blobToBase64(blob) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          if (typeof reader.result !== "string") {
+            reject(new Error("无法读取已处理的图片。"));
+            return;
+          }
+          const separator = reader.result.indexOf(",");
+          if (separator < 0) {
+            reject(new Error("无法编码图片。"));
+            return;
+          }
+          resolve(reader.result.slice(separator + 1));
+        };
+        reader.onerror = () => reject(reader.error || new Error("无法读取已处理的图片。"));
+        reader.readAsDataURL(blob);
+      });
     }
 
     saveButton.addEventListener("click", async () => {
@@ -189,37 +212,55 @@
       try {
         if (!selectedBlob) throw new Error("请先选择图片");
         const fileUrl = `https://api.github.com/repos/${repoOwner}/${repoName}/contents/${qrPath}`;
-        const existingResponse = await fetch(`${fileUrl}?ref=${branch}`, {
-          headers: {
-            Authorization: `Bearer ${token}`,
-            Accept: "application/vnd.github+json"
+        const content = await blobToBase64(selectedBlob);
+        let result = null;
+
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          const existingResponse = await fetch(`${fileUrl}?ref=${branch}`, {
+            headers: {
+              Authorization: `Bearer ${token}`,
+              Accept: "application/vnd.github+json"
+            },
+            cache: "no-store"
+          });
+          if (!existingResponse.ok) throw new Error("无法读取仓库中的二维码文件");
+          const existing = await existingResponse.json();
+          const response = await fetch(fileUrl, {
+            method: "PUT",
+            headers: {
+              Authorization: `Bearer ${token}`,
+              Accept: "application/vnd.github+json",
+              "Content-Type": "application/json"
+            },
+            body: JSON.stringify({
+              message: "Update consultation QR code",
+              content,
+              sha: existing.sha,
+              branch
+            })
+          });
+          const data = await response.json();
+          if (response.ok) {
+            result = data;
+            break;
           }
-        });
-        if (!existingResponse.ok) throw new Error("无法读取仓库中的二维码文件");
-        const existing = await existingResponse.json();
-        const bytes = new Uint8Array(await selectedBlob.arrayBuffer());
-        const response = await fetch(fileUrl, {
-          method: "PUT",
-          headers: {
-            Authorization: `Bearer ${token}`,
-            Accept: "application/vnd.github+json",
-            "Content-Type": "application/json"
-          },
-          body: JSON.stringify({
-            message: "Update consultation QR code",
-            content: bytesToBase64(bytes),
-            sha: existing.sha,
-            branch
-          })
-        });
-        const result = await response.json();
-        if (!response.ok) {
+
+          const shaConflict = response.status === 409
+            || (response.status === 422 && (
+              /does not match/i.test(data.message || "")
+              || data.errors?.some((error) => error.field === "sha")
+            ));
+          if (shaConflict && attempt < 2) continue;
+          if (shaConflict) {
+            throw new Error("二维码文件在保存时被其他更新修改，刷新版本后仍无法保存，请稍后重试。");
+          }
           if (response.status === 403 || response.status === 404) {
             throw new Error("Token 没有写入权限：请确认已为 shougongjober/- 授予 Contents write 权限");
           }
-          throw new Error(result.message || "保存失败");
+          throw new Error(data.message || "保存失败");
         }
 
+        if (!result) throw new Error("保存失败：未收到 GitHub 的成功响应。");
         preview.src = `${qrPath}?v=${result.content.sha}`;
         status.textContent = "已提交到 GitHub，GitHub Pages 部署完成后所有访客会看到新二维码。";
       } catch (error) {
